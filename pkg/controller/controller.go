@@ -20,13 +20,12 @@ const (
 	// 5ms, 10ms, 20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1.3s, 2.6s, 5.1s, 10.2s, 20.4s, 41s, 82s
 	maxRetries = 15
 
-	// defaultWorkerThreadiness is the number of goroutines spawned
-	// to service an informer event queue. Use 10, mainly because
-	// the cloud-private-ip-config controller will have a section
-	// in its sync where it will block for quite a while for an
-	// atomic operation. We don't want to hold up other IPs from
-	// being processed during that window.
-	defaultWorkerThreadiness = 10
+	// defaultWorkerThreadiness is the number of goroutines spawned to service
+	// an informer event queue. Workers processing IPs for the same node are
+	// serialized by the cloud provider's per-node mutex, but higher counts
+	// improve cross-node parallelism and ensure pending batches accumulate
+	// quickly when many IPs need processing (e.g., during cluster upgrades).
+	defaultWorkerThreadiness = 30
 
 	// ClientTimeout specifies the timeout for our calls to the API server for
 	// all client operations

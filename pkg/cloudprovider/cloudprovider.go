@@ -67,6 +67,27 @@ type CloudProviderIntf interface {
 	CleanupNode(nodeName string)
 }
 
+// CloudProviderWithBatchIntf is implemented by providers that can apply
+// multiple IP operations against the same node in a single cloud API call,
+// amortizing the cost of the read-modify-write cycle on the target NIC.
+// Providers that implement this interface are expected to hold their
+// per-node lock for the duration of the batched update, as the cloud may
+// reject concurrent updates against the same interface.
+// Both methods return one error per input IP, aligned by index.
+type CloudProviderWithBatchIntf interface {
+	// AssignPrivateIPs assigns all the given IP addresses to the VM
+	// instance corresponding to the node in a single operation. It returns
+	// one error per IP; an entry is ErrAlreadyExistingIP if that IP is
+	// already associated with the node.
+	AssignPrivateIPs(ips []net.IP, node *corev1.Node) []error
+
+	// ReleasePrivateIPs releases all the given IP addresses from the VM
+	// instance corresponding to the node in a single operation. It returns
+	// one error per IP; an entry is ErrNonExistingIP if that IP is not
+	// assigned to the node.
+	ReleasePrivateIPs(ips []net.IP, node *corev1.Node) []error
+}
+
 // CloudProviderWithMoveIntf is additional interface that can be added to cloud
 // plugins that can benefit from a separate set of operations on IP address
 // failover, instead of running ReleasePrivateIP followed by AssignPrivateIP.

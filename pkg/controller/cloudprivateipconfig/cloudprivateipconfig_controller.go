@@ -59,6 +59,10 @@ type CloudPrivateIPConfigController struct {
 	// initialSyncHook is an optional function called during InitialSync for
 	// cloud-provider-specific cleanup. If nil, no cleanup is performed.
 	initialSyncHook func() error
+	// ipBatcher accumulates cloud IP assign/release requests per node over a
+	// short time window and flushes them as a single cloud call, when the
+	// provider supports it. Otherwise it passes requests through directly.
+	ipBatcher *ipBatcher
 }
 
 // NewCloudPrivateIPConfigController returns a new CloudPrivateIPConfig controller
@@ -76,6 +80,7 @@ func NewCloudPrivateIPConfigController(
 		cloudNetworkClient:         cloudNetworkClientset,
 		cloudPrivateIPConfigLister: cloudPrivateIPConfigInformer.Lister(),
 		ctx:                        controllerContext,
+		ipBatcher:                  newIPBatcher(cloudProviderClient),
 	}
 
 	if cfg.PlatformType == cloudprovider.PlatformTypeAzure {
@@ -340,7 +345,7 @@ func (c *CloudPrivateIPConfigController) SyncHandler(key string) error {
 		if node != nil {
 			// This is a blocking call. If the IP is not assigned then don't treat
 			// it as an error.
-			if releaseErr := c.cloudProviderClient.ReleasePrivateIP(ip, node); releaseErr != nil && !errors.Is(releaseErr, cloudprovider.ErrNonExistingIP) {
+			if releaseErr := c.ipBatcher.ReleasePrivateIP(ip, node); releaseErr != nil && !errors.Is(releaseErr, cloudprovider.ErrNonExistingIP) {
 				// Delete operation encountered an error, requeue
 				status = &cloudnetworkv1.CloudPrivateIPConfigStatus{
 					Node: nodeNameToDel,
@@ -462,7 +467,7 @@ func (c *CloudPrivateIPConfigController) SyncHandler(key string) error {
 		// This is a blocking call. If the IP is assigned (for ex: in case we
 		// were killed during the last sync but managed sending the cloud
 		// request away prior to that) then don't treat it as an error.
-		if assignErr := c.cloudProviderClient.AssignPrivateIP(ip, node); assignErr != nil && !errors.Is(assignErr, cloudprovider.ErrAlreadyExistingIP) {
+		if assignErr := c.ipBatcher.AssignPrivateIP(ip, node); assignErr != nil && !errors.Is(assignErr, cloudprovider.ErrAlreadyExistingIP) {
 			// If we couldn't even execute the assign request, set the status to
 			// failed.
 			status = &cloudnetworkv1.CloudPrivateIPConfigStatus{

@@ -2,6 +2,7 @@ package cloudprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -42,6 +43,15 @@ const (
 	defaultAzurePrivateIPCapacity = 256
 	// defaultAzureOperationTimeout is the timeout for all Azure operations
 	defaultAzureOperationTimeout = 10 * time.Second
+	// defaultAzurePollingTimeout is the timeout for polling Azure NIC update
+	// operations to completion. Azure NIC updates involve multiple API
+	// roundtrips and can take significantly longer than the initial request.
+	defaultAzurePollingTimeout = 2 * time.Minute
+)
+
+var (
+	errAzureNICUpdatePollingFailed  = errors.New("azure NIC update polling failed")
+	errAzureNICUpdatePollingTimeout = errors.New("azure NIC update polling timed out")
 )
 
 // Azure implements the API wrapper for talking
@@ -174,106 +184,196 @@ func (a *Azure) initCredentials() error {
 }
 
 func (a *Azure) AssignPrivateIP(ip net.IP, node *corev1.Node) error {
-	ipc := ip.String()
-	klog.Infof("Acquiring node lock for assigning ip address, node: %s, ip: %s", node.Name, ipc)
+	return a.AssignPrivateIPs([]net.IP{ip}, node)[0]
+}
+
+// AssignPrivateIPs assigns all the given IP addresses to the node's primary
+// network interface in a single Azure NIC read-modify-write cycle. The
+// per-node mutex is held for the duration of the operation, as Azure rejects
+// concurrent updates against the same interface. It returns one error per
+// input IP, aligned by index.
+func (a *Azure) AssignPrivateIPs(ips []net.IP, node *corev1.Node) []error {
 	nodeLock := a.getNodeLock(node.Name)
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
+	return a.assignIPConfigs(ips, node)
+}
+
+func (a *Azure) assignIPConfigs(ips []net.IP, node *corev1.Node) []error {
+	errs := make([]error, len(ips))
+	failAll := func(err error) []error {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+
 	instance, err := a.getInstance(node)
 	if err != nil {
-		return fmt.Errorf("error while retrieving instance details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving instance details from Azure: %w", err))
 	}
 	networkInterfaces, err := a.getNetworkInterfaces(instance)
 	if err != nil {
-		return fmt.Errorf("error while retrieving interface details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving interface details from Azure: %w", err))
 	}
 	if networkInterfaces[0].Properties == nil {
-		return fmt.Errorf("nil network interface properties")
+		return failAll(fmt.Errorf("nil network interface properties"))
 	}
-	applicationSecurityGroups := networkInterfaces[0].Properties.IPConfigurations[0].Properties.ApplicationSecurityGroups
 
-	// Perform the operation against the first interface listed, which will be
-	// the primary interface (if it's defined as such) or the first one returned
-	// following the order Azure specifies.
 	networkInterface := networkInterfaces[0]
-	// Assign the IP
-	ipConfigurations := networkInterface.Properties.IPConfigurations
-	name := fmt.Sprintf("%s_%s", node.Name, ipc)
-	untrue := false
+	applicationSecurityGroups := networkInterface.Properties.IPConfigurations[0].Properties.ApplicationSecurityGroups
 
-	newIPConfiguration := &armnetwork.InterfaceIPConfiguration{
-		Name: &name,
-		Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
-			PrivateIPAddress:          &ipc,
-			PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
-			Subnet:                    networkInterface.Properties.IPConfigurations[0].Properties.Subnet,
-			Primary:                   &untrue,
-			ApplicationSecurityGroups: applicationSecurityGroups,
-		},
+	existingIPs := make(map[string]bool, len(networkInterface.Properties.IPConfigurations))
+	for _, ipCfg := range networkInterface.Properties.IPConfigurations {
+		existingIPs[ptr.Deref(ipCfg.Properties.PrivateIPAddress, "")] = true
 	}
-	for _, ipCfg := range ipConfigurations {
-		if ptr.Deref(ipCfg.Properties.PrivateIPAddress, "") == ipc {
-			json, err := ipCfg.MarshalJSON()
-			if err != nil {
-				klog.Errorf("Failed to marshall the ip configuration: %v", err)
-			}
-			klog.Warningf("IP: %s is already assigned to node: %s with the ip configuration: %s", ipc, node.Name, json)
-			return ErrAlreadyExistingIP
+
+	needsUpdate := []int{}
+	appendedIPs := make(map[string]bool, len(ips))
+	for i, ip := range ips {
+		ipc := ip.String()
+		if existingIPs[ipc] {
+			klog.Warningf("IP: %s is already assigned to node: %s", ipc, node.Name)
+			errs[i] = ErrAlreadyExistingIP
+			continue
 		}
+		if appendedIPs[ipc] {
+			// Duplicate within the batch: the first occurrence is already
+			// being added to the NIC, so this one rides along with the same
+			// update.
+			needsUpdate = append(needsUpdate, i)
+			continue
+		}
+		appendedIPs[ipc] = true
+		name := fmt.Sprintf("%s_%s", node.Name, ipc)
+		untrue := false
+		networkInterface.Properties.IPConfigurations = append(networkInterface.Properties.IPConfigurations,
+			&armnetwork.InterfaceIPConfiguration{
+				Name: &name,
+				Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
+					PrivateIPAddress:          &ipc,
+					PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+					Subnet:                    networkInterface.Properties.IPConfigurations[0].Properties.Subnet,
+					Primary:                   &untrue,
+					ApplicationSecurityGroups: applicationSecurityGroups,
+				},
+			})
+		needsUpdate = append(needsUpdate, i)
 	}
-	ipConfigurations = append(ipConfigurations, newIPConfiguration)
-	networkInterface.Properties.IPConfigurations = ipConfigurations
-	// Send the request
-	klog.Warningf("Egress IP %s will have no outbound connectivity except for the infrastructure subnet: "+
-		"omitting backend address pool when adding secondary IP", ipc)
+
+	if len(needsUpdate) == 0 {
+		return errs
+	}
+
+	batchIPs := make([]string, 0, len(needsUpdate))
+	for _, i := range needsUpdate {
+		batchIPs = append(batchIPs, ips[i].String())
+		klog.Warningf("Egress IP %s will have no outbound connectivity except for the infrastructure subnet: "+
+			"omitting backend address pool when adding secondary IP", ips[i].String())
+	}
+	klog.Infof("Batch assigning %d IPs to node %s: %v", len(needsUpdate), node.Name, batchIPs)
+
 	poller, err := a.createOrUpdate(networkInterface)
 	if err != nil {
-		return fmt.Errorf("error while updating network interface: %w", err)
+		for _, i := range needsUpdate {
+			errs[i] = fmt.Errorf("error while updating network interface: %w", err)
+		}
+		return errs
 	}
-	return a.waitForCompletion(poller)
+	err = a.waitForCompletion(poller)
+	for _, i := range needsUpdate {
+		errs[i] = err
+	}
+	return errs
 }
 
 func (a *Azure) ReleasePrivateIP(ip net.IP, node *corev1.Node) error {
-	klog.Infof("Acquiring node lock for releasing ip address, node: %s, ip: %s", node.Name, ip.String())
+	return a.ReleasePrivateIPs([]net.IP{ip}, node)[0]
+}
+
+// ReleasePrivateIPs releases all the given IP addresses from the node's
+// primary network interface in a single Azure NIC read-modify-write cycle.
+// The per-node mutex is held for the duration of the operation, as Azure
+// rejects concurrent updates against the same interface. It returns one
+// error per input IP, aligned by index.
+func (a *Azure) ReleasePrivateIPs(ips []net.IP, node *corev1.Node) []error {
 	nodeLock := a.getNodeLock(node.Name)
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
+	return a.releaseIPConfigs(ips, node)
+}
+
+func (a *Azure) releaseIPConfigs(ips []net.IP, node *corev1.Node) []error {
+	errs := make([]error, len(ips))
+	failAll := func(err error) []error {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+
 	instance, err := a.getInstance(node)
 	if err != nil {
-		return fmt.Errorf("error while retrieving instance details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving instance details from Azure: %w", err))
 	}
 	networkInterfaces, err := a.getNetworkInterfaces(instance)
 	if err != nil {
-		return fmt.Errorf("error while retrieving interface details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving interface details from Azure: %w", err))
 	}
-	// Perform the operation against the first interface listed, which will be
-	// the primary interface (if it's defined as such) or the first one returned
-	// following the order Azure specifies.
 	networkInterface := networkInterfaces[0]
-	// Release the IP
-	keepIPConfiguration := []*armnetwork.InterfaceIPConfiguration{}
-	ipAssigned := false
 	if networkInterface.Properties == nil {
-		return fmt.Errorf("nil network interface properties")
+		return failAll(fmt.Errorf("nil network interface properties"))
 	}
+
+	releaseSet := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		releaseSet[ip.String()] = true
+	}
+
+	keepIPConfiguration := []*armnetwork.InterfaceIPConfiguration{}
+	removedIPs := make(map[string]bool, len(ips))
 	for _, ipConfiguration := range networkInterface.Properties.IPConfigurations {
-		if assignedIP := net.ParseIP(ptr.Deref(ipConfiguration.Properties.PrivateIPAddress, "")); assignedIP != nil && !assignedIP.Equal(ip) {
+		assignedIP := net.ParseIP(ptr.Deref(ipConfiguration.Properties.PrivateIPAddress, ""))
+		if assignedIP != nil && releaseSet[assignedIP.String()] {
+			removedIPs[assignedIP.String()] = true
+		} else {
 			keepIPConfiguration = append(keepIPConfiguration, ipConfiguration)
-		} else if assignedIP != nil && assignedIP.Equal(ip) {
-			ipAssigned = true
 		}
 	}
-	// Short-circuit if the IP never existed to begin with
-	if !ipAssigned {
-		return ErrNonExistingIP
+
+	needsUpdate := []int{}
+	for i, ip := range ips {
+		if !removedIPs[ip.String()] {
+			klog.Warningf("IP: %s is not assigned to node: %s", ip.String(), node.Name)
+			errs[i] = ErrNonExistingIP
+		} else {
+			needsUpdate = append(needsUpdate, i)
+		}
 	}
+
+	if len(needsUpdate) == 0 {
+		return errs
+	}
+
+	batchIPs := make([]string, 0, len(needsUpdate))
+	for _, i := range needsUpdate {
+		batchIPs = append(batchIPs, ips[i].String())
+	}
+	klog.Infof("Batch releasing %d IPs from node %s: %v", len(needsUpdate), node.Name, batchIPs)
+
 	networkInterface.Properties.IPConfigurations = keepIPConfiguration
-	// Send the request
 	poller, err := a.createOrUpdate(networkInterface)
 	if err != nil {
-		return fmt.Errorf("error while updating network interface: %w", err)
+		for _, i := range needsUpdate {
+			errs[i] = fmt.Errorf("error while updating network interface: %w", err)
+		}
+		return errs
 	}
-	return a.waitForCompletion(poller)
+	err = a.waitForCompletion(poller)
+	for _, i := range needsUpdate {
+		errs[i] = err
+	}
+	return errs
 }
 
 func (a *Azure) GetNodeEgressIPConfiguration(node *corev1.Node, cpicIPs sets.Set[string]) ([]*NodeEgressIPConfiguration, error) {
@@ -390,12 +490,44 @@ func (a *Azure) createOrUpdate(networkInterface armnetwork.Interface) (*runtime.
 	return poller, nil
 }
 
-func (a *Azure) waitForCompletion(poller *runtime.Poller[armnetwork.InterfacesClientCreateOrUpdateResponse]) error {
-	// No specified timeout for this operation, because a valid value doesn't
-	// seem possible to estimate. Note: Azure has some defaults defined here:
+// waitForCompletion polls an Azure NIC update until it completes or the
+// configured polling timeout expires.
+func (a *Azure) waitForCompletion(
+	poller *runtime.Poller[armnetwork.InterfacesClientCreateOrUpdateResponse],
+) error {
+	// Previously, no timeout was specified for this operation because a valid
+	// value didn't seem possible to estimate. Note: Azure has some defaults
+	// defined here:
 	// https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime@v1.17.0#Poller.PollUntilDone
-	if _, err := poller.PollUntilDone(context.TODO(), nil); err != nil {
-		return err
+	//
+	// Cap the polling to defaultAzurePollingTimeout (2 min). Each NIC update
+	// involves 7-8 Azure API roundtrips; 2 min allows ~4 poll cycles at the
+	// SDK's default 30s interval, which is generous for a single IP add/remove.
+	// If the operation hasn't completed by then, return an error so the
+	// controller can retry and the per-node mutex is released.
+	// A deadline means this controller stopped waiting; the Azure long-running
+	// operation may still be active. Keep this log distinct from other polling
+	// failures so retries can be correlated with Azure operation conflicts.
+	// Do not log resource identifiers or raw SDK errors because they can contain
+	// environment-specific resource paths or response details.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultAzurePollingTimeout)
+	defer cancel()
+	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		elapsed := time.Since(start)
+		if errors.Is(err, context.DeadlineExceeded) {
+			klog.Errorf(
+				"Azure NIC update polling timed out: elapsed=%s timeout=%s",
+				elapsed, defaultAzurePollingTimeout,
+			)
+			return fmt.Errorf("waiting for Azure NIC update to complete: %w", errors.Join(errAzureNICUpdatePollingTimeout, err))
+		} else {
+			klog.Errorf(
+				"Azure NIC update polling failed: elapsed=%s timeout=%s category=other",
+				elapsed, defaultAzurePollingTimeout,
+			)
+			return fmt.Errorf("waiting for Azure NIC update to complete: %w", errors.Join(errAzureNICUpdatePollingFailed, err))
+		}
 	}
 	return nil
 }
